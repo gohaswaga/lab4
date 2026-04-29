@@ -1,0 +1,237 @@
+create database SalesDB
+use SalesDB
+
+create table Customers(
+	customerId int identity(1, 1) primary key,
+	fullName nvarchar(100) not null,
+	email nvarchar(100) unique not null,
+	registrationDate datetime not null default getdate()
+)
+
+create table Orders(
+	orderId int identity(1, 1) primary key,
+	customerId int not null,
+	orderTotal float not null check(orderTotal > 0),
+	orderDate datetime not null default getdate(),
+	status nvarchar(20) not null default 'Новый'
+	constraint fk_1 foreign key (customerId) references Customers(customerId)
+)
+
+create database LogisticsDB
+use LogisticsDB
+
+create table Warehouses(
+	warehouseId int identity(1, 1) primary key,
+	location nvarchar(100) unique not null,
+	capacity float not null,
+	managerContact nvarchar(50) not null default 'Не назначен',
+	createdDate datetime not null default getdate()
+)
+
+create table Shipments(
+	shipmentId int identity(1, 1) primary key,
+	warehouseId int not null,
+	orderId int not null,
+	trackingCode nvarchar(50) unique not null,
+	weight float not null,
+	dispatchDate datetime,
+	status nvarchar(20) not null default 'Ожидает отправки'
+	constraint fk_2 foreign key (warehouseId) references Warehouses(warehouseId)
+)
+
+--2--
+
+use SalesDB
+
+go
+create function fn_GetCustomers()
+returns table
+as
+return (select customers.customerId, customers.fullName, customers.email, customers.registrationDate from customers)
+go
+
+go
+create function fn_GetOrdersByStatus(@status nvarchar(20))
+returns table
+as
+return (select orders.orderId, customers.fullName, customers.email, orders.orderTotal, orders.orderDate, orders.status from orders
+		join customers on orders.customerId = customers.customerId
+		where orders.status = @status)
+go
+
+go
+create function fn_GetOrders()
+returns table
+as
+return (select orders.orderId, customers.fullName, customers.email, orders.orderTotal, orders.orderDate, orders.status from orders
+		join customers on orders.customerId = customers.customerId)
+go
+
+
+use LogisticsDB
+
+go
+create function fn_GetShipmentsByWarehouse(@wid int)
+returns table
+as
+return (select shipments.shipmentId, shipments.warehouseId, warehouses.location, warehouses.managerContact, shipments.orderId,
+		shipments.trackingCode, shipments.weight, shipments.dispatchDate, shipments.status from shipments
+		join warehouses on shipments.warehouseId = warehouses.warehouseId
+		where shipments.warehouseId = @wid)
+go
+
+go
+create function fn_GetShipments()
+returns table
+as
+return (select shipments.shipmentId, shipments.warehouseId, warehouses.location, warehouses.managerContact, shipments.orderId,
+		shipments.trackingCode, shipments.weight, shipments.dispatchDate, shipments.status from shipments
+		join warehouses on shipments.warehouseId = warehouses.warehouseId)
+go
+
+go
+create function fn_GetWarehouse()
+returns table
+as
+return (select warehouses.warehouseId, warehouses.location, warehouses.capacity, warehouses.managerContact, warehouses.createdDate from warehouses)
+go
+
+--3--
+
+use SalesDB
+
+create trigger trg_AddToShipments
+on orders
+after insert, update
+as
+begin
+	begin transaction
+		begin try
+			insert into LogisticsDB.dbo.Shipments(warehouseId, orderId, trackingCode, dispatchDate, weight, status)
+				select 1, orderId,'trk_' + convert(nvarchar(46), newid()), null, 1, 'Ожидает отправки' from inserted
+				where inserted.status = 'Подтверждён' and not exists (select 1 from LogisticsDB.dbo.Shipments where LogisticsDB.dbo.Shipments.orderId = inserted.orderId)
+			commit transaction
+		end try
+		begin catch
+			rollback transaction
+			throw
+		end catch
+end
+
+--4--
+
+go
+create procedure pr_AddCustomers @fullName nvarchar(100), @email nvarchar(100), @registrationDate datetime = null
+as
+begin
+	if @registrationDate is null
+		set @registrationDate = getdate()
+
+	if(@email not like '%@%.%')
+	begin
+		raiserror('Почта должна содержать @ и домен.', 0, 0)
+		return
+	end
+	
+	if exists (select 1 from SalesDB.dbo.Customers where email = @email)
+	begin
+		raiserror('Email должен быть уникальным.', 0, 0)
+		return
+	end
+
+	insert into SalesDB.dbo.Customers values(@fullName, @email, @registrationDate)
+end
+go
+
+go
+create procedure pr_AddOrders @customersId int, @orderTotal float, @orderDate datetime = null, @status nvarchar(20) = 'Новый'
+as
+begin
+	if @orderDate is null
+		set @orderDate = getdate()
+
+	if(@orderTotal <= 0)
+	begin
+		raiserror('orderTotal должен быть больше 0.', 0, 0)
+		return
+	end
+
+	if not exists (select 1 from customers where customerId = @customersId)
+	begin
+		raiserror('Такого customersId нет.', 0, 0)
+		return
+	end
+
+	insert into SalesDB.dbo.Orders values(@customersId, @orderTotal, @orderDate, @status)
+end
+go
+
+use LogisticsDB
+
+go
+create procedure pr_AddWarehouse @location nvarchar(100), @capacity float, @managerContact nvarchar(50) = 'Не назначен', @createdDate datetime = null
+as
+begin
+	if @createdDate is null
+		set @createdDate = getdate()
+
+	if exists (select 1 from LogisticsDB.dbo.Warehouses where location = @location)
+	begin
+		raiserror('location должна быть уникальным.', 0, 0)
+		return
+	end
+
+	insert into LogisticsDB.dbo.Warehouses values(@location, @capacity, @managerContact, @createdDate)
+end
+go
+
+
+use LogisticsDB
+
+go
+create procedure ProblemUpdate
+as
+begin
+	begin transaction
+		begin try
+			update Warehouses set location = (select top 1 location from Warehouses)
+			commit transaction
+		end try
+		begin catch
+			rollback transaction
+			raiserror('Ошибка update', 16, 1)
+		end catch
+end
+go
+
+--проверочка--
+
+use SalesDB
+exec pr_AddCustomers 'Goha Swag', 'goha.swagovich@mail.ru'
+exec pr_AddCustomers 'Анна Сергеевна', 'anna.moon@company.com'
+exec pr_AddOrders 1, 1500.50
+exec pr_AddOrders 2, -500
+
+select * from fn_GetCustomers()
+select * from fn_GetOrders()
+
+use LogisticsDB
+exec pr_AddWarehouse 'Склад Северный', 5000
+exec pr_AddWarehouse 'Склад Южный', 3500
+
+use SalesDB
+update Orders set status = 'Подтверждён' where orderId = 1
+
+use LogisticsDB
+select * from fn_GetShipments()
+select * from fn_GetWarehouse()
+
+exec ProblemUpdate
+exec pr_AddWarehouse 'Склад Западный', 2800
+
+use SalesDB
+select * from fn_GetCustomers()
+select * from fn_GetOrders()
+use LogisticsDB
+select * from fn_GetShipments()
+select * from fn_GetWarehouse()
